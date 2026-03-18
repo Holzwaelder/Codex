@@ -1,0 +1,152 @@
+(*
+Refactoring-Vorschlag für die Kabelsteuerung.
+Ziele:
+- Doppelten Code für Spark-/ODAC-Fehler zusammenführen.
+- Wiederholte Zähler- und Aktions-Resets zentralisieren.
+- Magische Zahlen über Konstanten dokumentieren.
+- Bedingungen lesbarer strukturieren.
+*)
+
+REGION Konstanten
+    VAR CONSTANT
+        C_MAX_KABEL                 : INT  := 5;
+        C_MAX_AKTIVE_ZAEHLER        : INT  := 4;
+        C_SPARK_FOLGEWEG_MM         : REAL := 600.0;
+        C_ODAC_FOLGEWEG_MM          : REAL := 950.0;
+        C_EINSCHUSS_OFFSET_MM       : REAL := 970.0;
+        C_STOPRAMPE_MM              : REAL := 300.0;
+        C_DRUCKLAENGE_STD_MM        : REAL := 20.0;
+        C_DRUCKLAENGE_SONDER_MM     : REAL := 40.0;
+    END_VAR;
+END_REGION
+
+REGION Hilfslogik
+
+    // Drucklänge anhand der Rezeptur bestimmen.
+    IF (#in_DruckKW = 2) OR (#in_DruckKW = 6) OR (#in_DruckKW = 7) THEN
+        #rDrucklängeÜbergang := C_DRUCKLAENGE_SONDER_MM;
+    ELSE
+        #rDrucklängeÜbergang := C_DRUCKLAENGE_STD_MM;
+    END_IF;
+
+    // Globale Berechnungen.
+    #rKabelLaenge         := #in_rLängeWarm + #in_rLängeKaltEnde;
+    #rEinschusslänge      := #in_rRezEinschusspos + C_EINSCHUSS_OFFSET_MM;
+    #rDiffMesserEtikett   := #in_stcParaKabel."rDiffDetektor-Messer" - #in_stcParaKabel."rDiffDetektor-Etikett";
+    #rDiffEtikettDrucker  := #in_stcParaKabel."rDiffDetektor-Etikett" - #in_stcParaKabel."rDiffDetektor-Drucker";
+    #rWegRampeStop        := C_STOPRAMPE_MM;
+
+    // Indizes einmalig absichern.
+    IF (#iAktKabelAmDetektor <= 0) OR (#iNächstesKabelAmDetktor <= 0) THEN
+        #iAktKabelAmDetektor := 1;
+        #iNächstesKabelAmDetktor := 2;
+    END_IF;
+
+END_REGION
+
+REGION Fehlerbehandlung
+
+    #R_TRIG_SparkFehler(CLK := #in_boSparkfehler AND #in_boSparkAktiv);
+    #R_TRIG_OdacFehler(CLK := #in_boOdacFehler AND #in_boOdacAktiv);
+
+    #boZumbachAuswertungAktiv := (#in_iKabeltyp <= 2) AND #in_stcBetriebsarten.boAutoStart;
+    #boNaechstesKabelAktiv    := #io_stcKabel[#iNächstesKabelAmDetktor].boInProduktion;
+
+    IF #boZumbachAuswertungAktiv THEN
+
+        // Sparkfehler.
+        IF #R_TRIG_SparkFehler.Q THEN
+            IF #boNaechstesKabelAktiv THEN
+                #iFehlerBasisIndex := #iNächstesKabelAmDetktor;
+            ELSE
+                #iFehlerBasisIndex := #iAktKabelAmDetektor;
+            END_IF;
+
+            IF (#LängeKabel[#iFehlerBasisIndex].out_rAktZähler + C_SPARK_FOLGEWEG_MM) < #rKabelLaenge THEN
+                #iIndexSpark := #iFehlerBasisIndex;
+                #rLängeBeiSparkFehler := #LängeKabel[#iFehlerBasisIndex].out_rAktZähler;
+            ELSE
+                #iIndexSpark := #iFehlerBasisIndex + 1;
+                #rLängeBeiSparkFehler := C_SPARK_FOLGEWEG_MM - #LängeKabel[#iFehlerBasisIndex].out_rAktZähler;
+            END_IF;
+
+            IF (#iIndexSpark >= 1) AND (#iIndexSpark <= C_MAX_KABEL) THEN
+                #io_stcKabel[#iIndexSpark].boSparkfehler := TRUE;
+                #io_stcKabel[#iIndexSpark].rSparkfehlerBeiLänge := #rLängeBeiSparkFehler;
+            END_IF;
+
+            "DB:09.00.1-HMI Connect".rSparkFehlerLänge := #rLängeBeiSparkFehler;
+        END_IF;
+
+        // ODAC-Fehler.
+        IF #R_TRIG_OdacFehler.Q THEN
+            IF #boNaechstesKabelAktiv THEN
+                #iFehlerBasisIndex := #iNächstesKabelAmDetktor;
+            ELSE
+                #iFehlerBasisIndex := #iAktKabelAmDetektor;
+            END_IF;
+
+            IF (#LängeKabel[#iFehlerBasisIndex].out_rAktZähler + C_ODAC_FOLGEWEG_MM) < #rKabelLaenge THEN
+                #iIndexOdac := #iFehlerBasisIndex;
+                #rLängeBeiOdacFehler := #LängeKabel[#iFehlerBasisIndex].out_rAktZähler;
+            ELSE
+                #iIndexOdac := #iFehlerBasisIndex + 1;
+                #rLängeBeiOdacFehler := C_ODAC_FOLGEWEG_MM - #LängeKabel[#iFehlerBasisIndex].out_rAktZähler;
+            END_IF;
+
+            IF (#iIndexOdac >= 1) AND (#iIndexOdac <= C_MAX_KABEL) THEN
+                #io_stcKabel[#iIndexOdac].boDurchmesserfehler := TRUE;
+                #io_stcKabel[#iIndexOdac].rDurchmesserFehlerBeiLänge := #rLängeBeiOdacFehler;
+            END_IF;
+
+            "DB:09.00.1-HMI Connect".rOdacFehlerLänge := #rLängeBeiOdacFehler;
+        END_IF;
+
+    END_IF;
+
+    IF #in_boTasteFehlerReset THEN
+        #iIndexSpark := 0;
+        #iIndexOdac := 0;
+    END_IF;
+
+END_REGION
+
+REGION Längenzähler
+
+    FOR #i := 1 TO C_MAX_AKTIVE_ZAEHLER DO
+        #LängeKabel[#i](
+            in_rAktuelleLängeGeber := #"in_rAktLänge[mm]",
+            in_boZählerSet         := #LängeKabel[#i].in_boZählerSet
+        );
+
+        #LängeKabel[#i].in_boZählerReset := FALSE;
+    END_FOR;
+
+END_REGION
+
+REGION ResetStandardAktionen
+
+    // Zentraler Reset, damit derselbe Block nicht mehrfach gepflegt werden muss.
+    #io_WickelnCtrl.Aktionen.boRaupeRestwegBisEtikett := FALSE;
+    #io_WickelnCtrl.Aktionen.boEtikettieren           := FALSE;
+    #io_WickelnCtrl.Aktionen.boRaupeEinschuss         := FALSE;
+    #io_WickelnCtrl.Aktionen.boZählerReset            := FALSE;
+    #io_WickelnCtrl.Aktionen.boWickelnBisEtikett      := FALSE;
+    #io_WickelnCtrl.Aktionen.boStartWickelnSchnitt    := FALSE;
+    #io_WickelnCtrl.Aktionen.boKabelSchneiden         := FALSE;
+    #io_WickelnCtrl.Aktionen.boVorschubBisEtikett     := FALSE;
+    #io_WickelnCtrl.Aktionen.boStoppOhneSchnitt       := FALSE;
+    #io_WickelnCtrl.Aktionen.boDruckÜbergang          := FALSE;
+    #io_WickelnCtrl.Aktionen.boWickelnVmax            := FALSE;
+    #io_WickelnCtrl.Aktionen.boEinschussMax           := FALSE;
+
+    #boAktionDruckKaltWarmKalt := FALSE;
+
+END_REGION
+
+REGION Hinweise_zur_weiteren_Optimierung
+    // 1. Die Schrittketten 100..210 und 300..3013 sollten in eigene Methoden/Funktionen getrennt werden.
+    // 2. Wiederkehrende Prüfungen für Etikett/Druck/Schnitt lassen sich in Hilfsfunktionen kapseln.
+    // 3. #iAktKabelAmDetektor und #iNächstesKabelAmDetktor sollten über eine gemeinsame Hilfsroutine verwaltet werden.
+    // 4. Für alle festen Wege und Offsets sollten sprechende Konstanten statt Literale verwendet werden.
+END_REGION
